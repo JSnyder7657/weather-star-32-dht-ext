@@ -93,8 +93,6 @@ int read_dht() {
 		} else bit_index--;
 	}
 
-	// if(dht_data[2] & 0x80) temperature *= -1;	// negative temp, brrr it's freezing
-
 	// Verify if checksum is ok. If so, then we can create an esp send request.
 	// Checksum is the sum of Data 8 bits masked out 0xFF
 	if (dht_data[4] == ((dht_data[0] + dht_data[1] + dht_data[2] + dht_data[3]) & 0xFF)) {        
