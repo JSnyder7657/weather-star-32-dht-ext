@@ -84,3 +84,11 @@ menu "Example Configuration"
             ESPNOW wake interval
 
 endmenu
+
+menu "Wi-Fi Configuration"
+    config WIFI_SSID
+        string "Wi-Fi SSID"
+    
+    config WIFI_PASSWORD
+        string "Wi-Fi Password"
+endmenu

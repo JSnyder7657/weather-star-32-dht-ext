@@ -9,6 +9,20 @@ void handle_error(char *msg, bool reboot) {
 
 //**********************************************************************************************************************
 
+void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data) {
+    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
+        ESP_ERROR_CHECK(esp_wifi_connect());
+    } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
+        ESP_LOGE(TAG_ERROR, "Disconnected; reconnecting");
+        esp_wifi_connect();
+    } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
+        ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
+        ESP_LOGI(TAG_INFO, "Got IP: " IPSTR, IP2STR(&event->ip_info.ip));
+    }
+}
+
+//**********************************************************************************************************************
+
 void espnow_send_cb(const esp_now_send_info_t *tx_info, esp_now_send_status_t status) {
     if (tx_info == NULL) {
         handle_error("Send cb arg error", false);
@@ -19,17 +33,6 @@ void espnow_send_cb(const esp_now_send_info_t *tx_info, esp_now_send_status_t st
     } else {
         ESP_LOGI(TAG_INFO, "Data sent successfully.");
     }
-}
-
-void espnow_data_prepare(espnow_send_param_t *send_param) {
-    espnow_data_t *buf = (espnow_data_t *) send_param->data_bits;
-
-    assert(send_param->len >= sizeof(espnow_data_t));
-
-    buf->crc = 0;
-    buf->magic = send_param->magic;
-    buf->data_bits = 0;
-    buf->crc = esp_crc16_le(UINT16_MAX, (uint8_t const *) buf, send_param->len);
 }
 
 //**********************************************************************************************************************
@@ -44,7 +47,7 @@ int get_signal_level(int us_timeout, bool state) {
 	return uSec;
 }
 
-int read_dht(uint32_t *data_bits) {
+int read_dht() {
     int uSec;
 	uint8_t byte_index, bit_index, dht_data[MAX_DHT_DATA_SIZE];
 	uSec = 0;
@@ -95,7 +98,7 @@ int read_dht(uint32_t *data_bits) {
 	// Verify if checksum is ok. If so, then we can create an esp send request.
 	// Checksum is the sum of Data 8 bits masked out 0xFF
 	if (dht_data[4] == ((dht_data[0] + dht_data[1] + dht_data[2] + dht_data[3]) & 0xFF)) {        
-        *data_bits = (((dht_data[0] << 8) | dht_data[1]) << 16) | ((dht_data[2] << 8) | dht_data[3]);
+        send_data->data_bits = (((dht_data[0] << 8) | dht_data[1]) << 16) | ((dht_data[2] << 8) | dht_data[3]);
 		return DHT_OK;
     } else  {
 		return DHT_CHECKSUM_ERROR;
@@ -107,13 +110,12 @@ void task_read_dht(void *arg) {
 	while (true) {
 		ulTaskNotifyTakeIndexed(0, pdTRUE, portMAX_DELAY);
 
-        if ((ret = read_dht(send_param->data_bits) == DHT_TIMEOUT_ERROR)) {
+        if ((ret = read_dht() == DHT_TIMEOUT_ERROR)) {
             handle_error("DHT timeout error", false);
         } else if (ret == DHT_CHECKSUM_ERROR) {
             handle_error("DHT checksum error", false);
         } else {
-            ESP_LOGI(TAG_INFO, "data_bits = 0x%x", *send_param->data_bits);
-            if ((ret = esp_now_send(dest_mac_address, ((const uint8_t *) send_param->data_bits), 
+            if ((ret = esp_now_send(dest_mac_address, ((const uint8_t *) send_data), 
                     sizeof(espnow_data_t))) != ESP_OK) {
                 handle_error("Send error", false);
             } else {
@@ -145,6 +147,25 @@ esp_err_t init_pins() {
     return gpio_config(&error_led_config);
 }
 
+void init_wifi() {
+    esp_netif_create_default_wifi_sta();
+
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+
+    ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL));
+
+    wifi_config_t wifi_config = {0};
+    snprintf((char *) wifi_config.sta.ssid, sizeof(wifi_config.sta.ssid), "%s", CONFIG_WIFI_SSID);
+    snprintf((char *) &wifi_config.sta.password, sizeof(wifi_config.sta.password), "%s", CONFIG_WIFI_PASSWORD);
+
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
+    ESP_ERROR_CHECK(esp_wifi_start());
+    ESP_ERROR_CHECK(esp_wifi_set_channel(CONFIG_ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE));
+}
+
 esp_err_t init_espnow(void) {
     // Initialize ESPNOW and register sending callback function.
     ESP_ERROR_CHECK(esp_now_init());
@@ -153,9 +174,6 @@ esp_err_t init_espnow(void) {
     ESP_ERROR_CHECK(esp_now_set_wake_window(CONFIG_ESPNOW_WAKE_WINDOW));
     ESP_ERROR_CHECK(esp_wifi_connectionless_module_set_wake_interval(CONFIG_ESPNOW_WAKE_INTERVAL));
 #endif
-    // Set primary master key.
-    ESP_ERROR_CHECK(esp_now_set_pmk((uint8_t *) CONFIG_ESPNOW_PMK));
-
     // Add broadcast peer information to peer list.
     esp_now_peer_info_t *peer = (esp_now_peer_info_t *) calloc(1, sizeof(esp_now_peer_info_t));
     if (peer == NULL) {
@@ -170,18 +188,10 @@ esp_err_t init_espnow(void) {
     free(peer);
 
     // Initialize sending parameters.
-    if ((send_param = (espnow_send_param_t *) calloc(1, sizeof(espnow_send_param_t))) == NULL) {
+    if ((send_data = (espnow_data_t *) calloc(1, sizeof(espnow_data_t))) == NULL) {
         handle_error("Calloc send parameter fail", true);
     }
-    memset(send_param, 0, sizeof(espnow_send_param_t));
-    send_param->magic = esp_random();
-    send_param->count = CONFIG_ESPNOW_SEND_COUNT;
-    send_param->len = sizeof(espnow_data_t);
-    if ((send_param->data_bits = (uint32_t *) calloc(1, sizeof(uint32_t))) == NULL) {
-        handle_error("Calloc send buffer fail.", true);
-    }
-    memcpy(send_param->dest_mac, dest_mac_address, ESP_NOW_ETH_ALEN);
-    espnow_data_prepare(send_param);
+    memset(send_data, 0, sizeof(espnow_data_t));
 
     return ESP_OK;
 }
@@ -198,11 +208,7 @@ void app_main(void) {
     ESP_ERROR_CHECK(nvs_flash_init());
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
-
-    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
-    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
-    ESP_ERROR_CHECK(esp_wifi_set_mode(ESPNOW_WIFI_IF));
-    ESP_ERROR_CHECK(esp_wifi_start());
+    init_wifi();
 
 	// Init ESPNOW.
     ESP_LOGI(TAG_INFO, "Initializing ESPNOW ...");

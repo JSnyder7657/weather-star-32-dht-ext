@@ -58,7 +58,7 @@ typedef struct {
     uint32_t magic;                       //Magic number to determine which device to send unicast ESPNOW data.
     uint16_t count;                       //Total count of unicast ESPNOW data to be sent.
     int len;                              //Length of ESPNOW data to be sent, unit: byte.
-    uint32_t *data_bits;                  //Buffer pointing to ESPNOW data.
+    uint8_t *data_bits;                  //Buffer pointing to ESPNOW data.
     uint8_t dest_mac[ESP_NOW_ETH_ALEN];   //MAC address of destination device.
 } espnow_send_param_t;
 
@@ -76,10 +76,10 @@ enum {
 
 // Global vars
 //**********************************************************************************************************************
+// 68:09:47:16:0a:74
+static const uint8_t dest_mac_address[ESP_NOW_ETH_ALEN] = {0x68, 0x09, 0x47, 0x16, 0x0A, 0x74};
 
-static const uint8_t dest_mac_address[ESP_NOW_ETH_ALEN] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-
-espnow_send_param_t *send_param = NULL;
+espnow_data_t *send_data = NULL;
 
 TimerHandle_t read_dht_timer;
 TaskHandle_t read_dht_task_handler;
@@ -91,13 +91,16 @@ void handle_error(char *msg, bool reboot);
 
 //**********************************************************************************************************************
 
+void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data);
+
+//**********************************************************************************************************************
+
 void espnow_send_cb(const esp_now_send_info_t *tx_info, esp_now_send_status_t status);
-void espnow_data_prepare(espnow_send_param_t *send_param);
 
 //**********************************************************************************************************************
 
 int get_signal_level(int us_timeout, bool state);
-int read_dht(uint32_t *data_bits);
+int read_dht();
 void task_read_dht(void *arg);
 
 //**********************************************************************************************************************
